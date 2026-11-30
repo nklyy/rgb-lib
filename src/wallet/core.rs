@@ -972,9 +972,30 @@ pub trait WalletCore {
     ) -> Result<(), Error> {
         if matches!(options.keychain, SyncKeychain::Colored) {
             self.update_db_colored_txos_from_bdk(txn, include_spent, pending_witness_scripts)?;
+            self.drop_db_txos_of_replaced_txs(txn)?;
         }
         debug!(self.logger(), "Synced");
         Ok(())
+    }
+
+    /// The TXs BDK holds as canonical on each SPK of `keychain`. A sync marks as evicted the ones
+    /// the indexer no longer reports for their SPK, such as a receive replaced before confirming,
+    /// which would otherwise stay canonical, and its outputs unspent, forever.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn expected_spk_txids(
+        &self,
+        keychain: KeychainKind,
+    ) -> Vec<(ScriptBuf, bdk_wallet::bitcoin::Txid)> {
+        let wallet = self.bdk_wallet();
+        wallet
+            .tx_graph()
+            .list_expected_spk_txids(
+                wallet.local_chain(),
+                wallet.local_chain().tip().block_id(),
+                wallet.spk_index(),
+                (keychain, 0)..=(keychain, u32::MAX),
+            )
+            .collect()
     }
 
     /// Sync the BDK wallet via SPK-based requests to an electrum/esplora indexer.
@@ -1004,7 +1025,8 @@ pub trait WalletCore {
                     .collect();
                 let request = SyncRequest::builder()
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(self.expected_spk_txids(kc));
                 self.indexer().sync(request)?.into()
             }
             SyncStrategy::FastSync => {
@@ -1024,7 +1046,8 @@ pub trait WalletCore {
                 }
                 let request = SyncRequest::builder()
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(self.expected_spk_txids(kc));
                 self.indexer().sync(request)?.into()
             }
         };
@@ -1033,6 +1056,31 @@ pub trait WalletCore {
             .map_err(|e| Error::FailedBdkSync {
                 details: e.to_string(),
             })?;
+        Ok(())
+    }
+
+    /// Delete from the DB the unspent TXOs whose TX BDK knows but no longer holds as canonical, as
+    /// it was replaced or evicted before confirming: those outputs never existed, and keeping them
+    /// fails the consistency check of every later go online. TXOs an RGB operation refers to (a
+    /// coloring) are kept.
+    #[cfg(feature = "_online")]
+    fn drop_db_txos_of_replaced_txs(&self, txn: &DbTxn) -> Result<(), Error> {
+        let colored_txo_idxs: HashSet<i32> = txn
+            .iter_colorings()?
+            .into_iter()
+            .map(|c| c.txo_idx)
+            .collect();
+        let wallet = self.bdk_wallet();
+        for txo in txn.iter_txos()? {
+            if !txo.exists || txo.spent || colored_txo_idxs.contains(&txo.idx) {
+                continue;
+            }
+            let txid =
+                bdk_wallet::bitcoin::Txid::from_str(&txo.txid).expect("DB holds valid txids");
+            if wallet.tx_graph().get_tx(txid).is_some() && wallet.get_tx(txid).is_none() {
+                txn.del_txo(txo.idx)?;
+            }
+        }
         Ok(())
     }
 

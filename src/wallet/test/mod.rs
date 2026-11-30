@@ -758,6 +758,8 @@ mod multisig;
 mod new;
 #[cfg(feature = "electrum")]
 mod refresh;
+#[cfg(feature = "_online")]
+mod replaced_receive;
 #[cfg(feature = "electrum")]
 mod rust_only;
 #[cfg(feature = "_online")]
